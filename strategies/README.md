@@ -47,3 +47,11 @@ ask for it instead of guessing.
 - One change per version: copy the file, change ONE thing, bump the version in
   the filename (`ma-crossover-v2.json`), and keep the old file. Never edit a
   strategy file after it has produced a reported result.
+
+## Implemented execution details
+
+`npm run sample` runs both examples without a key, using a recorded real API fixture. Sample diagnostics do not establish historical universe membership. For production runs use the historical manifest described in the root README.
+
+The second example is `donchian-breakout.json`: a close above the preceding 20 bars' highest high enters at the next open; a close below the preceding 20 bars' lowest low exits at the next open. Version 1 supports exactly this 20-bar rule. Entry/exit text is validated against the supported rules; changing prose cannot silently change execution. Stops/targets must explicitly be null; leverage must be 1.
+
+Capital per pool is twice the fixed notional plus a full cost reserve. Both fee and slippage legs use entry notional. Positions close at the final bar open on a predetermined schedule; no final-bar entries. Reports embed the strategy and its SHA-256 hash. Keep old strategy versions and reports; change one parameter in a copied file for a new version.

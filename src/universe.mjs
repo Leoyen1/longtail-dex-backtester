@@ -1,34 +1,29 @@
-// Universe builder: which pools the backtest runs on.
-//
-// THE point of this project: the universe must include pools that DIED during
-// the window (drained, delisted, rugged, migrated) — not just the ones still
-// listed today. A universe built from today's listings is survivorship-biased
-// and its results are not to be trusted.
-//
-// Method (see the Codex brief for the full spec):
-//   1. Pull historical Solana pool lists for the window from CoinGecko onchain
-//      endpoints (pool lists + OHLCV availability), not from today's listings.
-//   2. Enrich with DexScreener pairs (liquidity, volume, pair age) and Solana
-//      RPC mint/freeze authority.
-//   3. Apply the documented inclusion rules (min liquidity at pool start,
-//      min bars of history, ...) and RECORD every exclusion with its reason.
-//   4. Write the universe to data/universe-<from>-<to>.json so a run is
-//      reproducible from the file alone.
-//
-// Honest limits (must be stated in the README of every run):
-//   - Coverage is limited to what CoinGecko's onchain data keeps. Pools that
-//     vanished before its coverage window are not in the data.
-//   - DexScreener only returns currently existing pairs, so it can enrich but
-//     cannot be the source of the dead-pool list.
-
-/**
- * Build the backtest universe for a date window.
- * @param {{from: string, to: string}} window ISO dates, e.g. { from: "2025-01-01", to: "2025-12-01" }
- * @returns {Promise<{pools: Array, excluded: Array<{pool: string, reason: string}>, meta: object}>}
- * TODO (Codex): implement per the brief. Do not ship a universe built from
- * today's listings only — that defeats the project.
- */
-export async function buildUniverse(window) {
-  void window;
-  throw new Error("buildUniverse not implemented yet — see the Codex brief.");
+import {enrichMints,enrichPairs} from './solana.mjs';
+import './env.mjs';
+import {readFile,writeFile,mkdir} from 'node:fs/promises';
+import {DATA_DIR} from './config.mjs';
+export const limitations = 'Coverage is limited to retained CoinGecko onchain history; pools vanished before coverage are absent. DexScreener returns current pairs only and cannot source a historical universe. Historical manifests may be incomplete; no claim of eliminating all survivorship bias.';
+export async function buildUniverse({from,to},rules) {
+ await mkdir(DATA_DIR,{recursive:true});
+ const path=process.env.UNIVERSE_FILE || `${DATA_DIR}/historical-pools.json`;
+ let manifest; try {manifest=JSON.parse(await readFile(path,'utf8'));}catch(e){throw Error(`Historical pool manifest required at ${path}; today's listings are forbidden. ${e.message}`);}
+ const pools=[],excluded=[];
+ if(manifest.network!=='solana'||!manifest.source?.url||!manifest.source?.description||manifest.source.kind!=='historical-snapshot'||Date.parse(manifest.observedAt)>Date.parse(from)||!Number.isFinite(Date.parse(manifest.observedAt))||!Array.isArray(manifest.pools)) throw Error('Manifest must be a sourced Solana historical snapshot observed at or before window start');
+ const seen=new Set();
+ for(const p of manifest.pools) {
+  let reason;
+  if(!p.address||seen.has(p.address)) reason='Missing or duplicate pool address';
+  else if(!Number.isFinite(p.liquidityUsdAtStart)||p.liquidityUsdAtStart<rules.minLiquidityUsdAtStart) reason='Missing or insufficient historical start liquidity';
+  else if(p.liquidityObservedAt!==from) reason='Start liquidity must be observed exactly at window start';
+  else if(!['dead','alive','unknown'].includes(p.statusAtEnd)||p.statusObservedAt!==to||!p.statusEvidence) reason='Missing evidenced end-window status';
+  seen.add(p.address);
+  if(reason) excluded.push({pool:p.address??null,reason}); else pools.push(p);
+ }
+ if(process.env.ENRICH_CURRENT==='1') {
+ const authorities=await enrichMints(pools.map(p=>p.baseMint));
+ for(const p of pools) if(p.baseMint) p.currentEnrichment={observedAt:new Date().toISOString(),authority:authorities[p.baseMint],dexscreener:await enrichPairs(p.baseMint)};
+ }
+ const result={pools,excluded,meta:{from,to,source:manifest.source,observedAt:manifest.observedAt,limitations,uncoveredSegments:manifest.uncoveredSegments??['Coverage outside supplied snapshot is excluded'],enrichment:'Current enrichment never determines inclusion or historical status'}};
+ await writeFile(`${DATA_DIR}/universe-${from}-${to}.json`,JSON.stringify(result,null,2));
+ return result;
 }

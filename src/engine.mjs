@@ -1,39 +1,57 @@
-// Backtest engine: mechanical, bar-by-bar, no lookahead.
-//
-// Rules (from the backtest skill — see the Codex brief):
-//   - Write the strategy rules down exactly before coding them; one change per version.
-//   - Signals fire on CLOSED bars only; fills happen at the NEXT bar's open.
-//   - Charge the FULL taker fee on every round trip and report gross profit,
-//     fees and net profit separately for every version.
-//   - Compute the breakeven move from the round-trip fee and compare it with
-//     the average favourable move. If breakeven > average move, the economics
-//     fail at any leverage — say so in the report.
-
-/** Fee for one round trip (buy + sell) on a notional in USD. */
-export function roundTripFee(notionalUsd, takerFeeRate) {
-  return notionalUsd * takerFeeRate * 2;
+import './env.mjs';
+import {readFile,writeFile,mkdir} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import {validateStrategy,signal} from './strategy.mjs';
+import {buildUniverse} from './universe.mjs';
+import {loadBars,validateBars,seconds} from './data.mjs';
+import {computeMetrics} from './metrics.mjs';
+import {renderReport,renderHtml} from './report.mjs';
+import {DATA_DIR} from './config.mjs';
+export function roundTripFee(n,r){return n*r*2;}
+export function slippageCost(n,b){return n*b/10000;}
+export function breakevenMove(n,r,b=0){return roundTripFee(n,r)+slippageCost(n,b);}
+export function tradeRecord(entry,exit,s,pool) {
+ const n=s.position.notionalUsd, quantity=n/entry.price,pnlGross=quantity*(exit.price-entry.price);
+ // Fixed-notional cost model: both fee legs and both slippage legs charged on entry notional.
+ const fee=roundTripFee(n,s.costs.takerFeeRate),slippage=2*slippageCost(n,s.costs.slippageBps);
+ return {pool,entryBar:entry.timestamp,exitBar:exit.timestamp,entryPrice:entry.price,exitPrice:exit.price,size:quantity,notionalUsd:n,fee,slippage,pnlGross,pnlNet:pnlGross-fee-slippage,favourableMove:Math.max(0,pnlGross),breakeven:breakevenMove(n,s.costs.takerFeeRate,2*s.costs.slippageBps),reason:exit.reason};
 }
-
-/** Slippage cost of one fill on a notional in USD. */
-export function slippageCost(notionalUsd, slippageBps) {
-  return (notionalUsd * slippageBps) / 10000;
+export function simulatePool(rows,s,pool='pool',{benchmark=false}={}) {
+ const bars=validateBars(rows);
+ if(bars.length<2) throw Error('At least two bars required');
+ const n=s.position.notionalUsd,reserve=breakevenMove(n,s.costs.takerFeeRate,2*s.costs.slippageBps),capital=2*n+reserve;
+ let entry=null,realized=0; const trades=[],equityCurve=[{timestamp:bars[0][0],equity:capital}];
+ // Last observed bar's open is a scheduled liquidation, known before the run. Last close never fills.
+ for(let i=0;i<bars.length;i++) {
+  const b=bars[i],decision=i?signal(bars,i-1,s.rules):null;
+  if(entry&&(i===bars.length-1||(!benchmark&&decision==='sell'))) {
+   const t=tradeRecord(entry,{timestamp:b[0],price:b[1],reason:i===bars.length-1?'scheduled-window-exit':'signal'},s,pool);trades.push(t);realized+=t.pnlNet;entry=null;
+  } else if(!entry&&i<bars.length-1&&(benchmark?i===0:decision==='buy')&&capital+realized>=n+reserve) entry={timestamp:b[0],price:b[1]};
+  const mark=entry?n*(b[4]/entry.price-1)-reserve:0;
+  equityCurve.push({timestamp:b[0]+seconds[s.timeframe],equity:capital+realized+mark});
+ }
+ return {trades,equityCurve,capital};
 }
-
-/** Breakeven favourable move (in USD on the same notional) for one round trip. */
-export function breakevenMove(notionalUsd, takerFeeRate, slippageBps = 0) {
-  return roundTripFee(notionalUsd, takerFeeRate) + slippageCost(notionalUsd, slippageBps);
-}
-
-/**
- * Run one strategy over one universe + window.
- * @param {{strategy: object, from: string, to: string}} args
- * @returns {Promise<{trades: Array, equityCurve: Array, summary: object}>}
- * TODO (Codex): implement the bar loop per the brief — closed-bar signals,
- * next-bar-open fills, full fee + slippage accounting, per-trade records.
- * A version that trades far more often than the strategy intends, or that
- * wins only because fees were left out, is a bug, not a result.
- */
 export async function runBacktest(args) {
-  void args;
-  throw new Error("runBacktest not implemented yet — see the Codex brief.");
+ const raw=typeof args.strategy==='string'?await readFile(args.strategy,'utf8'):JSON.stringify(args.strategy),s=validateStrategy(JSON.parse(raw));
+ const from=Date.parse(args.from)/1000,to=Date.parse(args.to)/1000,step=seconds[s.timeframe];
+ if(!Number.isFinite(from)||!Number.isFinite(to)) throw Error('Valid UTC dates required');
+ if(new Date(from*1000).toISOString().slice(0,10)!==args.from || new Date(to*1000).toISOString().slice(0,10)!==args.to || !/^\d{4}-\d{2}-\d{2}$/.test(args.from)||!/^\d{4}-\d{2}-\d{2}$/.test(args.to)||!Number.isFinite(from)||!Number.isFinite(to)||to<=from) throw Error('Valid increasing UTC dates required');
+ const universe=await buildUniverse(args,s.universe),runs=[],bench=[];
+ for(const p of universe.pools) {
+  // Network/auth failures abort; they must not silently shrink the universe.
+  const bars=await loadBars(p.address,s.timeframe,from,to);
+  let reason=bars.length<s.universe.minBars?'Insufficient OHLCV history':bars[0]?.[0]!==from||bars.at(-1)?.[0]+step!==to?'Incomplete window; no assumed liquidation for dead or missing pools':bars.some((b,i)=>i&&b[0]-bars[i-1][0]!==step)?'Missing bars; no forward fill':null;
+  if(reason){universe.excluded.push({pool:p.address,reason});continue;}
+  runs.push({...simulatePool(bars,s,p.address),pool:p});bench.push(simulatePool(bars,s,p.address,{benchmark:true}));
+ }
+ universe.pools=runs.map(r=>r.pool);
+ await writeFile(`${DATA_DIR}/universe-${args.from}-${args.to}.json`,JSON.stringify(universe,null,2));
+ if(!runs.length) throw Error('No eligible historical pools; see universe exclusion log. No performance result generated.');
+ const combine=(items)=>items[0].equityCurve.map((p,i)=>({timestamp:p.timestamp,equity:items.reduce((a,r)=>a+r.equityCurve[i].equity,0)}));
+ const trades=runs.flatMap(r=>r.trades),equityCurve=combine(runs),summary=computeMetrics(trades,equityCurve,{barSeconds:step});
+ const benchmark=computeMetrics(bench.flatMap(r=>r.trades),combine(bench),{barSeconds:step});
+ const result={summary,trades,equityCurve,benchmark,meta:{from:args.from,to:args.to,strategy:s,strategyHash:createHash('sha256').update(raw).digest('hex'),universeSize:runs.length,deadPoolCount:universe.pools.filter(p=>p.statusAtEnd==='dead').length,unknownStatusCount:universe.pools.filter(p=>p.statusAtEnd==='unknown').length,universe:universe.meta,excluded:universe.excluded,attribution:'Market data provided by CoinGecko API',costModel:'Fixed entry-notional fees and slippage on each side; exit at final bar open; equal independent pool sleeves; no compounding',warning:summary.tradeCount===0?'No trades; economics unassessed':summary.breakevenMove>summary.avgFavourableMove?'Economics fail at any leverage under these fixed cost assumptions: breakeven exceeds average favourable move.':'In-sample results do not establish future profit.'}};
+ await mkdir(DATA_DIR,{recursive:true});const hash=result.meta.strategyHash.slice(0,12),path=`${DATA_DIR}/report-${s.name}-v${s.version}-${hash}-${args.from}-${args.to}`;
+ await writeFile(`${path}.json`,JSON.stringify(result,null,2));await writeFile(`${path}.html`,renderHtml(result));console.log(renderReport(result));return result;
 }

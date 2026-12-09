@@ -1,3 +1,4 @@
+import './env.mjs';
 // CoinGecko Pro API client (Analyst plan key).
 //
 // The hackathon Analyst key is a Pro-plan key, so it uses the Pro base URL
@@ -35,11 +36,11 @@ async function cg(path) {
 
 /**
  * Pool OHLCV history. `timeframe` is e.g. "minute", "hour", "day".
- * TODO (Codex): confirm the exact path, `aggregate`, `before_timestamp` and
+ * Verified against the pool OHLCV reference: `aggregate`, `before_timestamp` and
  * `limit` params in the CoinGecko docs, and the response shape (OHLCV rows).
  */
 export async function poolOhlcv(poolAddress, timeframe, opts = {}) {
-  const q = new URLSearchParams();
+  const q = new URLSearchParams({ currency: "usd", token: "base", include_empty_intervals: "false" });
   if (opts.aggregate) q.set("aggregate", String(opts.aggregate));
   if (opts.beforeTimestamp) q.set("before_timestamp", String(opts.beforeTimestamp));
   if (opts.limit) q.set("limit", String(opts.limit));
@@ -59,3 +60,5 @@ export async function marketChartRange(coinId, from, to) {
       `?vs_currency=usd&from=${from}&to=${to}`
   );
 }
+
+export async function tokenDetail(address) { return cg(`/onchain/networks/solana/tokens/${encodeURIComponent(address)}`); }

@@ -1,16 +1,15 @@
-// Report: prints the run as a console table + JSON, always with the cost
-// assumptions and the buy-and-hold comparison next to the headline numbers.
-// A report that hides fees, slippage or the benchmark is not acceptable.
-
-/**
- * @param {{summary: object, trades: Array, equityCurve: Array, meta: object}} result
- * @returns {string} human-readable report text
- * TODO (Codex): implement — console table + the assumptions block
- * (taker fee, slippage, window, universe size, dead pools included) +
- * buy-and-hold comparison for the same window. HTML chart output is a
- * stretch goal for Dec 13 (see the brief).
- */
-export function renderReport(result) {
-  void result;
-  throw new Error("renderReport not implemented yet — see the Codex brief.");
+export function renderReport(r) {
+ const c=r.meta.strategy.costs;
+ return [`LongTail DEX Backtester | ${r.meta.from} to ${r.meta.to} (UTC, end exclusive)`,r.meta.attribution,
+ `Taker ${(c.takerFeeRate*100).toFixed(3)}% per side | Slippage ${c.slippageBps} bps per side | ${r.meta.costModel}`,
+ `Pools ${r.meta.universeSize}; dead ${r.meta.deadPoolCount}; unknown ${r.meta.unknownStatusCount}; excluded ${r.meta.excluded.length}`,
+ 'Metric                       Strategy           Buy & hold',
+ ...Object.keys(r.summary).map(k=>`${k.padEnd(28)} ${String(r.summary[k]===null?'undefined':r.summary[k].toFixed(4)).padEnd(18)} ${r.benchmark[k]===null?'undefined':r.benchmark[k].toFixed(4)}`),
+ r.meta.warning, r.summary.tradeCount && r.summary.breakevenMove>r.summary.avgFavourableMove?'Economics fail at any leverage under these fixed cost assumptions: breakeven exceeds average favourable move.':'In-sample observations do not establish future profit.',r.meta.universe.limitations,'In-sample only. Missing-price dead pools are excluded explicitly; this can still bias measured returns.'].join('\n');
+}
+export function renderHtml(r) {
+ const escape=s=>s.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+ const values=r.equityCurve.map(p=>p.equity),low=Math.min(...values),span=Math.max(...values)-low||1;
+ const points=values.map((v,i)=>`${20+i/Math.max(1,values.length-1)*960},${260-(v-low)/span*230}`).join(' ');
+ return `<!doctype html><html lang="en"><meta charset="utf-8"><title>LongTail backtest</title><style>body{background:#101c2a;color:#e6eef8;font:16px system-ui;margin:40px}pre{white-space:pre-wrap;line-height:1.6}svg{width:100%;max-width:1100px;border:1px solid #577}</style><h1>LongTail DEX Backtester</h1><p>Net portfolio equity (USD), chronological UTC bars. Market data provided by CoinGecko API.</p><svg viewBox="0 0 1000 300" role="img" aria-label="Net equity curve"><polyline fill="none" stroke="#65dbad" stroke-width="2" points="${points}"/><text x="20" y="290" fill="white">Min $${low.toFixed(2)} / Max $${Math.max(...values).toFixed(2)}</text></svg><pre>${escape(renderReport(r))}</pre></html>`;
 }
