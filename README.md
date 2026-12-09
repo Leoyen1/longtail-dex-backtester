@@ -23,7 +23,10 @@ No `npm install` is required. Copy `.env.example` to `.env` (`Copy-Item .env.exa
 npm run build-universe
 npm run backtest -- --strategy strategies/ma-crossover-v2.json --from 2026-12-04 --to 2026-12-09
 npm run backtest -- --strategy strategies/donchian-breakout-v2.json --from 2026-12-04 --to 2026-12-09
+npm run chart
 ```
+
+`npm run chart` regenerates `docs/equity-chart.html` (combined MA / Donchian / buy-and-hold net-equity chart) from the two JSON reports; the benchmark curve is recomputed with the engine's own simulation over the same cached bars and checked against the stored benchmark metrics.
 
 `build-universe` fetches the pinned historical snapshot, resolves pool addresses, classifies end-window status, writes `data/historical-pools.json`, validates it into `data/universe-2026-12-04-2026-12-09.json`, and caches each pool's hourly OHLCV under `data/ohlcv-<sha256>.json` so the backtests run offline afterwards. Re-runs are safe (cached OHLCV is reused). It needs network but no API key: OHLCV comes from CoinGecko Pro when `COINGECKO_API_KEY` is set, otherwise from the public GeckoTerminal API (same CoinGecko onchain data); pool resolution always uses GeckoTerminal, whose token-pools endpoint still lists dead pools. GeckoTerminal shares a per-IP budget with other tools on this machine, so the builder waits 5s between calls and backs off 65s on HTTP 429 — expect a few minutes per run.
 
@@ -106,6 +109,14 @@ Optional current DexScreener `GET https://api.dexscreener.com/latest/dex/tokens/
 
 Historical runs print a console table and always save a JSON report plus a standalone HTML net-equity chart under `data/`; `--out` saves an additional full JSON. Reports include window, strategy hash, fixed cost assumptions, universe/dead/unknown counts, exclusions, per-pool filled-bar counts, the dead-pool list with evidence, net/gross breakdown, benchmark and CoinGecko attribution.
 
+Combined chart: [docs/equity-chart.html](docs/equity-chart.html) plots MA crossover v2, Donchian breakout v2 and the buy-and-hold benchmark on one chart (regenerate with `npm run chart` after the backtests).
+
+![Net equity chart](docs/screenshots/equity-chart.png)
+
+![MA backtest console output](docs/screenshots/backtest-terminal.png)
+
+![Historical universe list](docs/screenshots/universe-list.png)
+
 Coverage is limited to retained CoinGecko onchain history; pools vanished before coverage are absent. DexScreener returns current pairs only and cannot source a historical universe. A supplied archive may also be incomplete. In-sample returns establish no future profit. Current liquidity or authority state is never historical evidence. No live trading.
 
-Remaining before submission: capture 2–4 real screenshots on Dec 13–14 and do a clean-clone historical run (`npm run build-universe`, then the two backtests). No demo video, submission or external contact is performed by this tool. The sample run is available now. New project; only client patterns are shared with LongTail Scout. MIT license.
+Remaining before submission: do a clean-clone historical run (`npm run build-universe`, then the two backtests, then `npm run chart`). No demo video, submission or external contact is performed by this tool. The sample run is available now. New project; only client patterns are shared with LongTail Scout. MIT license.

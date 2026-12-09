@@ -7,6 +7,7 @@
   "name": "longtail-dex-backtester",
   "scripts": {
     "build-universe": "node scripts/build-universe.mjs",
+    "chart": "node scripts/build-chart.mjs",
     "backtest": "node src/cli.mjs",
     "start": "node src/cli.mjs",
     "test": "node --test test/*.test.mjs",
