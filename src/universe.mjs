@@ -2,7 +2,18 @@ import {enrichMints,enrichPairs} from './solana.mjs';
 import './env.mjs';
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {DATA_DIR} from './config.mjs';
-export const limitations = 'Coverage is limited to retained CoinGecko onchain history; pools vanished before coverage are absent. DexScreener returns current pairs only and cannot source a historical universe. Historical manifests may be incomplete; no claim of eliminating all survivorship bias.';
+export const limitations = 'Coverage is limited to retained CoinGecko onchain history; pools vanished before coverage are absent. DexScreener returns current pairs only and cannot source a historical universe. Historical manifests may be incomplete; no claim of eliminating all survivorship bias. Start liquidity is the nearest daily observation at/before window start (within 2 days), not an intraday observation at the window-start instant.';
+export function liquidityDateOk(observedAt, from) {
+ // Start liquidity comes from daily snapshots (e.g. LongTail Scout's dated
+ // top-30 list). A snapshot observed during day D can only satisfy
+ // observedAt<=from when from is D+1 or later, so requiring the liquidity
+ // date to equal `from` exactly is jointly unsatisfiable with any real daily
+ // snapshot. Accept the nearest daily observation at/before window start
+ // (within 2 days). The anti-fraud intent is preserved: the observation must
+ // be dated at/before window start, never after it.
+ const o = Date.parse(observedAt), f = Date.parse(from);
+ return Number.isFinite(o) && Number.isFinite(f) && o <= f && f - o <= 2 * 86400 * 1000;
+}
 export async function buildUniverse({from,to},rules) {
  await mkdir(DATA_DIR,{recursive:true});
  const path=process.env.UNIVERSE_FILE || `${DATA_DIR}/historical-pools.json`;
@@ -14,7 +25,7 @@ export async function buildUniverse({from,to},rules) {
   let reason;
   if(!p.address||seen.has(p.address)) reason='Missing or duplicate pool address';
   else if(!Number.isFinite(p.liquidityUsdAtStart)||p.liquidityUsdAtStart<rules.minLiquidityUsdAtStart) reason='Missing or insufficient historical start liquidity';
-  else if(p.liquidityObservedAt!==from) reason='Start liquidity must be observed exactly at window start';
+  else if(!liquidityDateOk(p.liquidityObservedAt, from)) reason='Start liquidity must be observed on the window-start date or within 2 days before it (nearest daily observation at/before window start)';
   else if(!['dead','alive','unknown'].includes(p.statusAtEnd)||p.statusObservedAt!==to||!p.statusEvidence) reason='Missing evidenced end-window status';
   seen.add(p.address);
   if(reason) excluded.push({pool:p.address??null,reason}); else pools.push(p);
