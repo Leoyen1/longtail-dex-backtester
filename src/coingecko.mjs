@@ -40,7 +40,11 @@ async function cg(path) {
  * `limit` params in the CoinGecko docs, and the response shape (OHLCV rows).
  */
 export async function poolOhlcv(poolAddress, timeframe, opts = {}) {
-  const q = new URLSearchParams({ currency: "usd", token: "base", include_empty_intervals: "false" });
+  // include_empty_intervals=true: idle intervals come back at last close,
+  // zero volume (the standard way to build a continuous price series).
+  // Classification and minBars always judge traded bars only (volume > 0);
+  // see classifyStatus in scripts/build-universe.mjs and runBacktest.
+  const q = new URLSearchParams({ currency: "usd", token: "base", include_empty_intervals: "true" });
   if (opts.aggregate) q.set("aggregate", String(opts.aggregate));
   if (opts.beforeTimestamp) q.set("before_timestamp", String(opts.beforeTimestamp));
   if (opts.limit) q.set("limit", String(opts.limit));

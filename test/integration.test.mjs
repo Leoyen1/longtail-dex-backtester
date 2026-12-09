@@ -28,6 +28,8 @@ test('CLI end-to-end uses cached OHLCV offline and preserves dead-pool membershi
  const output=join(dir,`${strategy}.json`),args=['src/cli.mjs','--strategy',`strategies/${strategy}.json`,'--from',fromDate,'--to',toDate,'--out',output];
  const first=await exec(process.execPath,args,{env});assert.match(first.stdout,/Market data provided by CoinGecko API/);
  const result=JSON.parse(await readFile(output));assert.equal(result.meta.deadPoolCount,1);assert.equal(result.meta.universeSize,1);assert.equal(result.meta.excluded.length,1);assert.match(result.meta.excluded[0].reason,/Insufficient/);
+ assert.ok(Array.isArray(result.meta.deadPoolList));
+ assert.equal(typeof result.meta.filledBarsTotal,'number');
  assert.ok(Math.abs(result.summary.netProfit-result.summary.grossProfit+result.summary.totalFees+result.summary.totalSlippage)<1e-8);
  const second=await exec(process.execPath,args,{env});assert.equal(first.stdout,second.stdout);
  }

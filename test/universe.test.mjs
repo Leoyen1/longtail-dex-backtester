@@ -136,6 +136,104 @@ test('classifyStatus: alive, dead and unknown from bars + reserve', () => {
   assert.equal(classifyStatus({ bars: stopped, reserveUsd: 20000, from: fromUnix, to: toUnix }).status, 'unknown');
 });
 
+test('classifyStatus judges traded bars only, ignoring volume-0 filled bars', () => {
+  // Filled bars in the final 24h must not mask a death: the last real trade
+  // was 48h in and the price collapsed to 1%.
+  const traded = bars(fromUnix, 48, (i) => (i < 47 ? 1.0 : 0.01));
+  const filledTail = Array.from({ length: 72 }, (_, i) => [
+    fromUnix + (48 + i) * 3600,
+    0.01,
+    0.01,
+    0.01,
+    0.01,
+    0,
+  ]);
+  const dead = classifyStatus({
+    bars: [...traded, ...filledTail],
+    reserveUsd: 50000,
+    from: fromUnix,
+    to: toUnix,
+  });
+  assert.equal(dead.status, 'dead');
+  assert.match(dead.reason, /48 traded \+ 72 filled/);
+
+  // Filled bars interleaved with trading throughout the window: alive.
+  const mixed = bars(fromUnix, 120, () => 1.0).map((b, i) =>
+    i % 10 === 5 ? [b[0], b[1], b[2], b[3], b[4], 0] : b,
+  );
+  assert.equal(
+    classifyStatus({ bars: mixed, reserveUsd: 50000, from: fromUnix, to: toUnix }).status,
+    'alive',
+  );
+
+  // No traded bars at all: only the reserve decides.
+  const allFilled = bars(fromUnix, 120, () => 1.0).map((b) => [b[0], b[1], b[2], b[3], b[4], 0]);
+  assert.equal(
+    classifyStatus({ bars: allFilled, reserveUsd: 0, from: fromUnix, to: toUnix }).status,
+    'dead',
+  );
+  assert.equal(
+    classifyStatus({ bars: allFilled, reserveUsd: 5000, from: fromUnix, to: toUnix }).status,
+    'unknown',
+  );
+});
+
+test('buildUniverse waives the start-liquidity gate for pools with a complete traded OHLCV series', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'longtail-waiver-'));
+  const prior = process.env.UNIVERSE_FILE;
+  process.env.UNIVERSE_FILE = join(dir, 'manifest.json');
+  const universeFile = join('data', 'universe-2026-02-01-2026-02-06.json');
+  const base = {
+    address: 'pool-waived',
+    liquidityUsdAtStart: null,
+    liquidityObservedAt: '2026-01-31',
+    statusAtEnd: 'dead',
+    statusObservedAt: '2026-02-06',
+    statusEvidence: 'synthetic test evidence',
+    ohlcvComplete: true,
+  };
+  const manifest = {
+    network: 'solana',
+    observedAt: '2026-01-31T11:30:00Z',
+    source: {
+      kind: 'historical-snapshot',
+      url: 'https://example.test/archive',
+      description: 'Synthetic test only',
+    },
+    pools: [
+      base,
+      { ...base, address: 'pool-waived-low', liquidityUsdAtStart: 5000, ohlcvComplete: true },
+      { ...base, address: 'pool-not-complete', liquidityUsdAtStart: null, ohlcvComplete: false },
+      // No ohlcvComplete field at all after the JSON round-trip (undefined is
+      // dropped by JSON.stringify): an old manifest without the field.
+      { ...base, address: 'pool-no-flag', liquidityUsdAtStart: null, ohlcvComplete: undefined },
+    ],
+  };
+  try {
+    await writeFile(process.env.UNIVERSE_FILE, JSON.stringify(manifest));
+    const u = await buildUniverse(
+      { from: '2026-02-01', to: '2026-02-06' },
+      { minBars: 1, minLiquidityUsdAtStart: 10000 },
+    );
+    assert.equal(u.pools.length, 2);
+    const waived = u.pools.find((p) => p.address === 'pool-waived');
+    assert.equal(waived.liquidityGateWaived, true);
+    assert.match(waived.liquidityWaiverReason, /Complete traded OHLCV/);
+    assert.equal(u.pools.find((p) => p.address === 'pool-waived-low').liquidityGateWaived, true);
+    assert.equal(u.excluded.length, 2);
+    const notComplete = u.excluded.find((e) => e.pool === 'pool-not-complete');
+    assert.match(notComplete.reason, /liquidity/i);
+    assert.equal(notComplete.statusAtEnd, 'dead');
+    assert.equal(notComplete.statusEvidence, 'synthetic test evidence');
+    assert.equal(u.meta.resolutionExclusions.length, 0);
+  } finally {
+    if (prior === undefined) delete process.env.UNIVERSE_FILE;
+    else process.env.UNIVERSE_FILE = prior;
+    await rm(dir, { recursive: true });
+    await rm(universeFile, { force: true });
+  }
+});
+
 test('ohlcvCacheKey matches the key loadBars() computes', () => {
   const expected = createHash('sha256')
     .update(

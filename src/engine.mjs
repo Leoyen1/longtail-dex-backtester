@@ -40,18 +40,25 @@ export async function runBacktest(args) {
  const universe=await buildUniverse(args,s.universe),runs=[],bench=[];
  for(const p of universe.pools) {
   // Network/auth failures abort; they must not silently shrink the universe.
-  const bars=await loadBars(p.address,s.timeframe,from,to);
-  let reason=bars.length<s.universe.minBars?'Insufficient OHLCV history':bars[0]?.[0]!==from||bars.at(-1)?.[0]+step!==to?'Incomplete window; no assumed liquidation for dead or missing pools':bars.some((b,i)=>i&&b[0]-bars[i-1][0]!==step)?'Missing bars; no forward fill':null;
-  if(reason){universe.excluded.push({pool:p.address,reason});continue;}
-  runs.push({...simulatePool(bars,s,p.address),pool:p});bench.push(simulatePool(bars,s,p.address,{benchmark:true}));
+  const bars=await loadBars(p.address,s.timeframe,from,to); // filled (interior gaps only)
+  const filledCount=bars.filter(b=>b[5]===0).length;
+  const tradedCount=bars.length-filledCount;
+  let reason=tradedCount<s.universe.minBars?'Insufficient OHLCV history (traded bars)':bars[0]?.[0]!==from||bars.at(-1)?.[0]+step!==to?'Incomplete window; no assumed liquidation for dead or missing pools':bars.some((b,i)=>i&&b[0]-bars[i-1][0]!==step)?'Non-contiguous series after fill (bug)':null;
+  if(reason){universe.excluded.push({pool:p.address,reason,statusAtEnd:p.statusAtEnd??null,statusEvidence:p.statusEvidence??null,snapshotSymbol:p.snapshotSymbol??null});continue;}
+  runs.push({...simulatePool(bars,s,p.address),pool:{...p,filledBars:filledCount,tradedBars:tradedCount}});bench.push(simulatePool(bars,s,p.address,{benchmark:true}));
  }
  universe.pools=runs.map(r=>r.pool);
+ // Dead pools that were excluded, listed with evidence instead of hidden;
+ // and the per-pool filled-bar counts the report prints.
+ const deadPoolList=universe.excluded.filter(e=>e.statusAtEnd==='dead').map(e=>({pool:e.pool,symbol:e.snapshotSymbol??null,reason:e.reason,statusEvidence:e.statusEvidence??null}));
+ const filledBarsTotal=runs.reduce((a,r)=>a+(r.pool.filledBars||0),0);
+ const filledBarsByPool=runs.map(r=>({address:r.pool.address,symbol:r.pool.snapshotSymbol??null,filledBars:r.pool.filledBars||0,tradedBars:r.pool.tradedBars||0}));
  await writeFile(`${DATA_DIR}/universe-${args.from}-${args.to}.json`,JSON.stringify(universe,null,2));
  if(!runs.length) throw Error('No eligible historical pools; see universe exclusion log. No performance result generated.');
  const combine=(items)=>items[0].equityCurve.map((p,i)=>({timestamp:p.timestamp,equity:items.reduce((a,r)=>a+r.equityCurve[i].equity,0)}));
  const trades=runs.flatMap(r=>r.trades),equityCurve=combine(runs),summary=computeMetrics(trades,equityCurve,{barSeconds:step});
  const benchmark=computeMetrics(bench.flatMap(r=>r.trades),combine(bench),{barSeconds:step});
- const result={summary,trades,equityCurve,benchmark,meta:{from:args.from,to:args.to,strategy:s,strategyHash:createHash('sha256').update(raw).digest('hex'),universeSize:runs.length,deadPoolCount:universe.pools.filter(p=>p.statusAtEnd==='dead').length,unknownStatusCount:universe.pools.filter(p=>p.statusAtEnd==='unknown').length,universe:universe.meta,excluded:universe.excluded,attribution:'Market data provided by CoinGecko API',costModel:'Fixed entry-notional fees and slippage on each side; exit at final bar open; equal independent pool sleeves; no compounding',warning:summary.tradeCount===0?'No trades; economics unassessed':summary.breakevenMove>summary.avgFavourableMove?'Economics fail at any leverage under these fixed cost assumptions: breakeven exceeds average favourable move.':'In-sample results do not establish future profit.'}};
+ const result={summary,trades,equityCurve,benchmark,meta:{from:args.from,to:args.to,strategy:s,strategyHash:createHash('sha256').update(raw).digest('hex'),universeSize:runs.length,deadPoolCount:universe.pools.filter(p=>p.statusAtEnd==='dead').length,unknownStatusCount:universe.pools.filter(p=>p.statusAtEnd==='unknown').length,universe:universe.meta,excluded:universe.excluded,deadPoolList,filledBarsTotal,filledBarsByPool,attribution:'Market data provided by CoinGecko API',costModel:'Fixed entry-notional fees and slippage on each side; exit at final bar open; equal independent pool sleeves; no compounding',warning:summary.tradeCount===0?'No trades; economics unassessed':summary.breakevenMove>summary.avgFavourableMove?'Economics fail at any leverage under these fixed cost assumptions: breakeven exceeds average favourable move.':'In-sample results do not establish future profit.'}};
  await mkdir(DATA_DIR,{recursive:true});const hash=result.meta.strategyHash.slice(0,12),path=`${DATA_DIR}/report-${s.name}-v${s.version}-${hash}-${args.from}-${args.to}`;
  await writeFile(`${path}.json`,JSON.stringify(result,null,2));await writeFile(`${path}.html`,renderHtml(result));console.log(renderReport(result));return result;
 }

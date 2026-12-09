@@ -33,7 +33,7 @@ import '../src/env.mjs';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { fetchJson, sleep } from '../src/http.mjs';
-import { validateBars } from '../src/data.mjs';
+import { validateBars, fillEmptyIntervals } from '../src/data.mjs';
 import { buildUniverse } from '../src/universe.mjs';
 import { COINGECKO_PRO_BASE, CG_KEY, DATA_DIR } from '../src/config.mjs';
 
@@ -143,8 +143,13 @@ export function classifyStatus({ bars, reserveUsd, from, to }) {
   const fromS = from ?? fromUnix();
   const toS = to ?? toUnix();
   const finalDayStart = toS - 86400;
-  const last = bars.length ? bars.at(-1) : null;
-  const first = bars.length ? bars[0] : null;
+  // Judge traded bars only: volume-0 filled bars carry no new price
+  // information, and using them for "last trade" would call a dead pool
+  // alive. `traded` is the real series; filled bars are invisible here.
+  const traded = bars.filter((b) => b[5] > 0);
+  const filledCount = bars.length - traded.length;
+  const last = traded.length ? traded.at(-1) : null;
+  const first = traded.length ? traded[0] : null;
   const lastClose = last ? last[4] : null;
   const firstClose = first ? first[4] : null;
   const noBarsFinal24h = !last || last[0] < finalDayStart;
@@ -154,10 +159,11 @@ export function classifyStatus({ bars, reserveUsd, from, to }) {
   const reserveAlive = reserveUsd != null && Number.isFinite(reserveUsd) && reserveUsd >= 100;
   const reserveStr = reserveUsd == null ? 'unreported' : `$${reserveUsd}`;
   const barsStr =
-    bars.length === 0
-      ? 'no OHLCV bars in window'
-      : `bars ${iso(first[0])}..${iso(last[0])}, first close $${firstClose}, last close $${lastClose}`;
-  if (bars.length === 0) {
+    traded.length === 0
+      ? 'no traded OHLCV bars in window'
+      : `bars ${iso(first[0])}..${iso(last[0])}, first close $${firstClose}, last close $${lastClose}` +
+        (filledCount ? ` (${traded.length} traded + ${filledCount} filled bars)` : '');
+  if (traded.length === 0) {
     if (reserveDead)
       return { status: 'dead', reason: `${barsStr}; current reserve ${reserveStr} (< $100)` };
     return { status: 'unknown', reason: `${barsStr}; current reserve ${reserveStr}` };
@@ -208,7 +214,7 @@ async function resolvePool(mint) {
 }
 
 async function fetchPoolOhlcv(pool, fromS, toS) {
-  const qs = `aggregate=1&before_timestamp=${toS}&limit=1000&currency=usd&token=base&include_empty_intervals=false`;
+  const qs = `aggregate=1&before_timestamp=${toS}&limit=1000&currency=usd&token=base&include_empty_intervals=true`;
   let url;
   let headers = {};
   if (CG_KEY) {
@@ -300,7 +306,22 @@ async function main() {
         await writeFile(cachePath, JSON.stringify(bars));
         console.log(`${label}: pool ${pick.address.slice(0, 8)}… fetched ${bars.length} hourly bars`);
       }
-      const { status, reason } = classifyStatus({ bars, reserveUsd: pick.reserveUsd, from: fromS, to: toS });
+      // Fill residual interior gaps (stale cache rows predate the fill rule;
+      // fresh API rows already carry volume-0 filled bars). Counts below are
+      // taken from this filled sequence so the manifest matches what the
+      // backtest actually runs on. ohlcvComplete is the liquidity-gate
+      // waiver credential: a full traded series proves the pool existed
+      // and traded through the window even when start liquidity is unknown.
+      const filled = fillEmptyIntervals(bars, fromS, toS, 3600);
+      const ohlcvBars = filled.bars.filter((b) => b[5] > 0).length;
+      const ohlcvFilledBars = filled.filledCount;
+      const firstTraded = filled.bars.find((b) => b[5] > 0);
+      const lastTraded = [...filled.bars].reverse().find((b) => b[5] > 0);
+      const ohlcvComplete =
+        ohlcvBars >= rules.minBars &&
+        firstTraded?.[0] === fromS &&
+        lastTraded?.[0] + 3600 === toS;
+      const { status, reason } = classifyStatus({ bars: filled.bars, reserveUsd: pick.reserveUsd, from: fromS, to: toS });
       const evidence =
         `${reason}. OHLCV: ${CG_KEY ? 'CoinGecko Pro onchain' : 'GeckoTerminal public'} ` +
         `/networks/solana/pools/${pick.address}/ohlcv/hour, window ${from}..${to}; ` +
@@ -324,6 +345,9 @@ async function main() {
         poolDex: pick.dex,
         poolCreatedAt: pick.createdAt,
         poolSelection: pick.selection,
+        ohlcvBars,
+        ohlcvFilledBars,
+        ohlcvComplete,
       });
       console.log(`${label}: pool ${pick.address.slice(0, 8)}… status=${status} (${reason.slice(0, 80)})`);
       ohlcvByPool.set(pick.address, bars);
@@ -355,7 +379,7 @@ async function main() {
       'Pools created after the 2026-12-03 snapshot are excluded: the universe is defined by the snapshot, not by later listings.',
       'Tokens whose pool address could not be resolved are in resolutionExclusions, not in pools[].',
       'Historical per-pool reserve is not exposed by CoinGecko onchain, GeckoTerminal or DexScreener; start liquidity is the token aggregate DEX liquidity from the snapshot.',
-      'Pools whose price series stops mid-window are excluded by the backtest engine for missing bars (see the universe file); that exclusion can itself bias results.',
+      'Idle mid-window hours are filled at last close, zero volume (include_empty_intervals=true plus a local fill safety net); pools with fewer than minBars traded bars, or whose traded series does not cover the whole window, are excluded with reasons (see the universe file). Leading/trailing gaps are never filled; that exclusion can itself bias results.',
     ],
     pools: manifestPools,
     resolutionExclusions,
@@ -366,6 +390,7 @@ async function main() {
       timeframe: TIMEFRAME,
       snapshotCommit: SNAPSHOT_COMMIT,
       ohlcvSource: CG_KEY ? 'CoinGecko Pro onchain' : 'GeckoTerminal public (no key)',
+      emptyIntervals: 'include_empty_intervals=true (API) + local fill safety net in loadBars',
       builtAt: new Date().toISOString(),
     },
   };
